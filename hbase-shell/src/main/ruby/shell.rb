@@ -310,7 +310,7 @@ For more on the HBase Shell, see https://hbase.apache.org/docs
 
       hbase_receiver = HBaseReceiver.new
       # install all the IRB commands onto our receiver
-      IRB::ExtendCommandBundle.extend_object(hbase_receiver)
+      hbase_receiver.extend(IRB::ExtendCommandBundle)
       # Install all the hbase commands, constants, and instance variables @shell and @hbase. This
       # will override names that conflict with IRB methods like "help".
       export_all(hbase_receiver)

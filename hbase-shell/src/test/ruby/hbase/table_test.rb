@@ -236,7 +236,7 @@ module Hbase
 
     define_test "get_counter should work with integer keys" do
       @test_table.incr(12345, 'x:cnt')
-      assert_kind_of(Fixnum, @test_table._get_counter_internal(12345, 'x:cnt'))
+      assert_kind_of(Integer, @test_table._get_counter_internal(12345, 'x:cnt'))
     end
 
     define_test "get_counter should return nil for non-existent counters" do

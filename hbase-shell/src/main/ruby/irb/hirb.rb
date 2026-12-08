@@ -54,147 +54,67 @@ module IRB
       # Errors must abort a script run to set the exit code, but not a live prompt
       @exit_on_error = !interactive || input_method.is_a?(::IRB::FileInputMethod)
       super(workspace, input_method)
+      @context.extend(ContextHooks)
     ensure
       f.close
       $stdout = STDOUT
     end
 
     def set_context_workspace(workspace)
-      if @context.respond_to?(:workspace=)
+      if @context.respond_to?(:replace_workspace)
+        # irb 1.13 and later keep a stack of workspaces
+        @context.replace_workspace(workspace)
+      elsif @context.respond_to?(:workspace=)
         @context.workspace = workspace
       else
         @context.instance_variable_set(:@workspace, workspace)
       end
     end
 
-    def output_value(omit = false)
+    # irb 1.0 takes no argument here, later versions take 'omit'
+    def output_value(*)
       # Suppress output if last_value is 'nil'
       # Otherwise, when user types help, get ugly 'nil'
       # after all output.
-      super(omit) unless @context.last_value.nil?
+      super unless @context.last_value.nil?
     end
 
-    # Copied from https://github.com/ruby/irb/blob/v1.4.2/lib/irb.rb
-    # We override the rescue Exception block so the
-    # Shell::exception_handler can deal with the exceptions.
-    def eval_input
-      exc = nil
+    # IRB::Irb#eval_input calls this for any error raised by a statement. Overriding it, rather
+    # than a copy of eval_input, keeps the shell working across irb versions.
+    def handle_exception(exc)
+      # HBASE-26741: Raise exception so Shell::exception_handler can catch it and set a proper
+      # exit code on the process. Only a script run or -n needs that; a live prompt reports the
+      # error and carries on (HBASE-30370).
+      raise exc if @exit_on_error && !exc.is_a?(Interrupt)
 
-      @scanner.set_prompt do
-        |ltype, indent, continue, line_no|
-        if ltype
-          f = @context.prompt_s
-        elsif continue
-          f = @context.prompt_c
-        elsif indent > 0
-          f = @context.prompt_n
-        else
-          f = @context.prompt_i
-        end
-        f = "" unless f
-        if @context.prompting?
-          @context.io.prompt = p = prompt(f, ltype, indent, line_no)
-        else
-          @context.io.prompt = p = ""
-        end
-        if @context.auto_indent_mode and !@context.io.respond_to?(:auto_indent)
-          unless ltype
-            prompt_i = @context.prompt_i.nil? ? "" : @context.prompt_i
-            ind = prompt(prompt_i, ltype, indent, line_no)[/.*\z/].size +
-              indent * 2 - p.size
-            ind += 2 if continue
-            @context.io.prompt = p + " " * ind if ind > 0
-          end
-        end
-        @context.io.prompt
+      super
+    end
+
+    # HBASE-28660: Prevent command shadowing by incorrectly parsed local variables
+    def reject_shadowing_locals
+      cmd_names = self.class.command_names
+      workspace_binding = @context.workspace.binding
+      shadowing_vars = workspace_binding.local_variables & cmd_names
+      return if shadowing_vars.empty?
+
+      shadowing_vars.each do |var|
+        warn "WARN: '#{var}' is a reserved HBase command. Local variable assignment ignored."
       end
 
-      @scanner.set_input(@context.io, context: @context) do
-        signal_status(:IN_INPUT) do
-          if l = @context.io.gets
-            print l if @context.verbose?
-          else
-            if @context.ignore_eof? and @context.io.readable_after_eof?
-              l = "\n"
-              if @context.verbose?
-                printf "Use \"exit\" to leave %s\n", @context.ap_name
-              end
-            else
-              print "\n" if @context.prompting?
-            end
-          end
-          l
-        end
+      new_binding = @context.workspace.main.to_binding
+      (workspace_binding.local_variables - shadowing_vars).each do |var|
+        new_binding.local_variable_set(var, workspace_binding.local_variable_get(var))
       end
+      set_context_workspace(::IRB::WorkSpace.new(new_binding))
+    end
 
-      @scanner.set_auto_indent(@context) if @context.auto_indent_mode
-
-      @scanner.each_top_level_statement do |line, line_no|
-        signal_status(:IN_EVAL) do
-          begin
-            line.untaint if RUBY_VERSION < '2.7'
-            if IRB.conf[:MEASURE] && IRB.conf[:MEASURE_CALLBACKS].empty?
-              IRB.set_measure_callback
-            end
-            if IRB.conf[:MEASURE] && !IRB.conf[:MEASURE_CALLBACKS].empty?
-              result = nil
-              last_proc = proc{ result = @context.evaluate(line, line_no, exception: exc) }
-              IRB.conf[:MEASURE_CALLBACKS].inject(last_proc) { |chain, item|
-                _name, callback, arg = item
-                proc {
-                  callback.(@context, line, line_no, arg, exception: exc) do
-                    chain.call
-                  end
-                }
-              }.call
-              @context.set_last_value(result)
-            else
-              @context.evaluate(line, line_no, exception: exc)
-            end
-            if @context.echo?
-              if assignment_expression?(line)
-                if @context.echo_on_assignment?
-                  output_value(@context.echo_on_assignment? == :truncate)
-                end
-              else
-                output_value
-              end
-            end
-          rescue Interrupt => exc
-          rescue SystemExit, SignalException
-            raise
-          rescue Exception => exc
-            # HBASE-26741: Raise exception so Shell::exception_handler can catch it.
-            # This modifies this copied method from JRuby so that the HBase shell can
-            # manage the exception and set a proper exit code on the process.
-            # Otherwise keep the session alive and report the error, as the shell did before
-            # HBASE-26741. Supersedes HBASE-26880 (NameError) and HBASE-27726 (SyntaxError).
-            raise if @exit_on_error
-          else
-            exc = nil
-            next
-          ensure
-            # HBASE-28660: Prevent command shadowing by incorrectly parsed local variables
-            cmd_names = self.class.command_names
-            workspace_binding = @context.workspace.binding
-            shadowing_vars = workspace_binding.local_variables & cmd_names
-
-            if shadowing_vars.any?
-              shadowing_vars.each do |var|
-                warn "WARN: '#{var}' is a reserved HBase command. Local variable assignment ignored."
-              end
-
-              new_binding = @context.workspace.main.to_binding
-              (workspace_binding.local_variables - shadowing_vars).each do |var|
-                new_binding.local_variable_set(var, workspace_binding.local_variable_get(var))
-              end
-              set_context_workspace(::IRB::WorkSpace.new(new_binding))
-            end
-          end
-          handle_exception(exc)
-          @context.workspace.local_variable_set(:_, exc)
-          exc = nil
-        end
+    # Added to the IRB::Context of an HIRB, so the checks run after every statement whichever
+    # irb version drives the read-eval loop.
+    module ContextHooks
+      def evaluate(*args, **kwargs)
+        super
+      ensure
+        irb.reject_shadowing_locals
       end
     end
   end
