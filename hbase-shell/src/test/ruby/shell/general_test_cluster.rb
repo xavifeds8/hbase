@@ -228,9 +228,9 @@ class ShellTest < Test::Unit::TestCase
     assert_match(/WARN: 'processlist' is a reserved HBase command/, err_output)
   end
 
-  def new_hirb(input_method)
+  def new_hirb(input_method, interactive: true)
     IRB.setup(__FILE__) unless IRB.conf[:IRB_NAME]
-    IRB::HIRB.new(@shell.workspace, true, input_method)
+    IRB::HIRB.new(@shell.workspace, interactive, input_method)
   end
 
   define_test 'Shell::Shell should keep an interactive session alive on any error' do
@@ -247,5 +247,69 @@ class ShellTest < Test::Unit::TestCase
       hirb = new_hirb(IRB::HBaseLoader.file_for_load(file.path))
       assert_raise(TypeError) { capture_stdout { hirb.eval_input } }
     end
+  end
+
+  # JRuby's rescue Exception also catches Java exceptions, which are not kind_of?(Exception)
+  def error_raised_by
+    yield
+    nil
+  rescue Exception => e # rubocop:disable Lint/RescueException
+    e
+  end
+
+  def local_defined?(hirb, name)
+    hirb.context.workspace.binding.local_variable_defined?(name)
+  end
+
+  # A statement for each kind of error the shell has had to handle at the prompt
+  # (HBASE-26880, HBASE-27726, HBASE-30370), keyed by a name its class must contain.
+  STATEMENT_ERRORS = {
+    'NameError' => "no_such_command_or_variable\n",
+    'SyntaxError' => "eval('1 +')\n",
+    'ZeroDivisionError' => "1 / 0\n",
+    'NumberFormatException' => "java.lang.Integer.parseInt('x')\n"
+  }.freeze
+
+  STATEMENT_ERRORS.each do |name, statement|
+    define_test "Shell::Shell should report a #{name} at an interactive prompt and carry on" do
+      hirb = new_hirb(MockInputMethod.new([statement, "after_error = 5\n"]))
+      output = capture_stdout { hirb.eval_input }
+      assert_match(/#{name}/, output)
+      assert_equal(5, hirb.context.workspace.binding.local_variable_get(:after_error))
+    end
+
+    define_test "Shell::Shell should stop at a #{name} when not interactive" do
+      hirb = new_hirb(MockInputMethod.new([statement, "after_error = 5\n"]), interactive: false)
+      error = error_raised_by { capture_stdout { hirb.eval_input } }
+      assert_not_nil(error, 'the error should stop the session')
+      assert_match(/#{name}/, error.class.name)
+      assert(!local_defined?(hirb, :after_error), 'no statement should run after the error')
+    end
+  end
+
+  define_test 'Shell::Shell should stop and keep the code given to exit' do
+    hirb = new_hirb(MockInputMethod.new(["exit 3\n", "after_exit = 5\n"]), interactive: false)
+    main_context = IRB.conf[:MAIN_CONTEXT]
+    IRB.conf[:MAIN_CONTEXT] = hirb.context
+    begin
+      catch(:IRB_EXIT) { capture_stdout { hirb.eval_input } }
+    ensure
+      IRB.conf[:MAIN_CONTEXT] = main_context
+    end
+    assert_equal(3, @shell.exit_code)
+    assert(!local_defined?(hirb, :after_exit), 'no statement should run after exit')
+  end
+
+  define_test 'Shell::Shell should not echo nil but echo other values' do
+    hirb = new_hirb(MockInputMethod.new(["nil\n", "6 * 7\n"]))
+    hirb.context.return_format = "=> %s\n"
+    output = capture_stdout { hirb.eval_input }
+    assert_no_match(/=> nil/, output)
+    assert_match(/=> 42/, output)
+  end
+
+  define_test 'Shell::Shell should find a script on the load path and reject a missing one' do
+    assert_match(%r{irb/hirb\.rb\z}, IRB::HBaseLoader.path_for_load('irb/hirb.rb'))
+    assert_raise(LoadError) { IRB::HBaseLoader.path_for_load('no_such_script.rb') }
   end
 end
